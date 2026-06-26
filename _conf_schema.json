@@ -1,0 +1,133 @@
+{
+  "sessdata": {
+    "description": "B站 SESSDATA",
+    "type": "string",
+    "hint": "sessdata 获取请查看 README",
+    "obvious_hint": true
+  },
+  "interval_mins": {
+    "description": "检查间隔",
+    "type": "int",
+    "hint": "订阅检查间隔时间，单位分钟",
+    "obvious_hint": true,
+    "default": 5
+  },
+  "rai": {
+    "description": "图片渲染",
+    "type": "bool",
+    "hint": "是否以图片形式渲染输出，仅对图文动态生效",
+    "default": true
+  },
+  "node": {
+    "description": "转发消息",
+    "type": "bool",
+    "hint": "是否以转发消息形式推送，仅对图文动态生效",
+    "default": false
+  },
+  "dynamic_limit": {
+    "description": "动态数量限制",
+    "type": "int",
+    "hint": "每个 UP 主单次动态推送数量限制",
+    "default": 5
+  },
+  "subscription_rules": {
+    "description": "订阅会话列表",
+    "type": "template_list",
+    "hint": "每个会话可管理多个 UP 主",
+    "default": [],
+    "templates": {
+      "subscription_rule": {
+        "name": "推送目标会话",
+        "hint": "",
+        "hide_hint_in_list": true,
+        "use_display_item_as_title": true,
+        "display_item": "session_name",
+        "items": {
+          "target_id": {
+            "description": "推送目标会话",
+            "type": "string",
+            "hint": "群号或用户 ID"
+          },
+          "umo": {
+            "description": "完整会话 ID",
+            "type": "string",
+            "hint": "内部使用",
+            "invisible": true
+          },
+          "session_name": {
+            "description": "会话名称",
+            "type": "string",
+            "hint": "保存后自动尝试获取",
+            "invisible": true
+          },
+          "subscriptions": {
+            "description": "UP 主",
+            "type": "template_list",
+            "hint": "",
+            "default": [],
+            "templates": {
+              "up_subscription": {
+                "name": "UP 主",
+                "hint": "",
+                "hide_hint_in_list": true,
+                "use_display_item_as_title": true,
+                "display_item": "up_name",
+                "items": {
+                  "uid": {
+                    "description": "UID",
+                    "type": "string",
+                    "hint": ""
+                  },
+                  "up_name": {
+                    "description": "UP 主名称",
+                    "type": "string",
+                    "hint": "保存后自动尝试获取",
+                    "invisible": true
+                  },
+                  "filter_types": {
+                    "description": "类型",
+                    "type": "list",
+                    "render_type": "checkbox",
+                    "hint": "",
+                    "default": [
+                      "直播",
+                      "转发",
+                      "抽奖",
+                      "视频",
+                      "专栏",
+                      "图文"
+                    ],
+                    "items": {
+                      "type": "string"
+                    },
+                    "options": [
+                      "直播",
+                      "转发",
+                      "抽奖",
+                      "视频",
+                      "专栏",
+                      "图文"
+                    ]
+                  },
+                  "enabled": {
+                    "description": "启用",
+                    "type": "bool",
+                    "hint": "",
+                    "default": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "subscription_rules_migrated": {
+    "description": "订阅迁移标记",
+    "type": "bool",
+    "hint": "内部使用",
+    "default": false,
+    "invisible": true
+  }
+}
