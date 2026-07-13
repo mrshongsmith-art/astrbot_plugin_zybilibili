@@ -13,6 +13,7 @@ from astrbot.api.event.filter import (
     permission_type,
 )
 from astrbot.api.message_components import Image, Plain
+from astrbot.api.web import request
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.star.filter.command import GreedyStr
@@ -42,7 +43,7 @@ class Main(Star):
         self.style = self.cfg.get("renderer_template", DEFAULT_TEMPLATE)
 
         self.data_manager = DataManager()
-        self._sync_subscription_rules_from_data()
+        self._normalize_stored_subscription_sessions()
         self.renderer = Renderer(self, self.rai, self.style)
 
         # 优先使用 DataManager 中的凭据
@@ -61,6 +62,18 @@ class Main(Star):
         )
         self._restart_lock = asyncio.Lock()
         self._restart_task: asyncio.Task | None = None
+        self.context.register_web_api(
+            "/astrbot_plugin_zybilibili/subscriptions",
+            self._api_get_subscriptions,
+            ["GET"],
+            "Get grouped Bilibili subscriptions",
+        )
+        self.context.register_web_api(
+            "/astrbot_plugin_zybilibili/subscriptions",
+            self._api_save_subscriptions,
+            ["POST"],
+            "Save grouped Bilibili subscriptions",
+        )
         self._start_tasks()
 
     def _filter_types_to_push_types(self, filter_types: list[str]) -> list[str]:
@@ -114,444 +127,84 @@ class Main(Star):
         session_id = str(umo).split(":", 2)[-1]
         return session_id.split("_")[-1]
 
-    def _umo_from_rule(self, rule: dict) -> str:
-        """Resolve a complete UMO from a WebUI subscription rule.
+    def _normalize_subscription_umo(self, umo: str) -> str:
+        """Normalize group subscription UMO to the group target ID.
 
         Args:
-            rule: WebUI subscription rule.
+            umo: Unified message origin used as a subscription key.
 
         Returns:
-            Complete UMO when available, otherwise an empty string.
+            Normalized UMO. QQ group sessions like sender_id_group_id are reduced
+            to group_id so subscriptions are grouped by chat, not by operator.
         """
-        target_id = str(rule.get("target_id", "")).strip()
-        umo = str(rule.get("umo", "")).strip()
-        if umo and (not target_id or self._target_id_from_umo(umo) == target_id):
+        try:
+            session = MessageSession.from_str(umo)
+        except Exception:
             return umo
-        if not target_id:
-            return ""
-        matched = [
-            old_umo
-            for old_umo in self.data_manager.get_all_subscriptions()
-            if self._target_id_from_umo(old_umo) == target_id
-        ]
-        if len(matched) == 1:
-            return matched[0]
-        return f"default:GroupMessage:{target_id}"
+        if session.message_type != MessageType.GROUP_MESSAGE:
+            return umo
 
-    def _build_subscription_entry(
-        self, sub: dict | None, uid: str, filter_types: list[str] | None = None
-    ) -> dict:
-        """Build one WebUI UID subscription entry.
+        parts = session.session_id.split("_")
+        if len(parts) < 2 or not parts[-1].isdigit():
+            return umo
+        if not all(part.isdigit() for part in parts[:-1]):
+            return umo
+        session.session_id = parts[-1]
+        return str(session)
+
+    def _subscription_umo_from_arg(self, target: str) -> str:
+        """Resolve a command target argument to a subscription UMO.
 
         Args:
-            sub: Existing stored subscription data.
-            uid: UP UID.
-            filter_types: Legacy filtered type keys.
+            target: Bare group ID or complete unified message origin.
 
         Returns:
-            Template-list entry for one UP subscription.
+            Complete normalized subscription UMO.
         """
-        return {
-            "__template_key": "up_subscription",
-            "uid": uid,
-            "up_name": str((sub or {}).get("up_name", "")).strip() or uid,
-            "filter_types": self._filter_types_to_push_types(
-                filter_types
-                if filter_types is not None
-                else (sub or {}).get("filter_types", []) or []
-            ),
-            "enabled": True,
-        }
+        target = str(target).strip()
+        if target.isdigit():
+            return f"default:GroupMessage:{target}"
+        return self._normalize_subscription_umo(target)
 
-    def _build_subscription_rule(self, umo: str, subs: list[dict]) -> dict:
-        """Build one WebUI session subscription rule.
+    def _subscription_user_from_event(self, event: AstrMessageEvent) -> str:
+        """Get normalized subscription target UMO from an event.
 
         Args:
-            umo: Complete unified message origin.
-            subs: Existing stored subscriptions for this session.
+            event: Current AstrBot message event.
 
         Returns:
-            Template-list entry for one session.
+            Normalized subscription UMO for storing and querying subscriptions.
         """
-        return {
-            "__template_key": "subscription_rule",
-            "target_id": self._target_id_from_umo(umo),
-            "umo": umo,
-            "session_name": "",
-            "subscriptions": [
-                self._build_subscription_entry(sub, str(sub.get("uid")))
-                for sub in subs
+        return self._normalize_subscription_umo(event.unified_msg_origin)
+
+    def _normalize_stored_subscription_sessions(self):
+        """Migrate stored group subscriptions to group-only UMO keys."""
+        all_subs = self.data_manager.get_all_subscriptions()
+        if not isinstance(all_subs, dict) or not all_subs:
+            return
+
+        normalized: dict[str, list[dict]] = {}
+        changed = False
+        for umo, subscriptions in all_subs.items():
+            next_umo = self._normalize_subscription_umo(umo)
+            changed = changed or next_umo != umo
+            by_uid = {
+                str(sub.get("uid")): sub
+                for sub in normalized.setdefault(next_umo, [])
                 if sub.get("uid") is not None
-            ],
-        }
-
-    def _sync_subscription_rules_from_data(self):
-        """Populate WebUI subscription rules from existing stored subscriptions."""
-        all_subs = self.data_manager.get_all_subscriptions()
-        rules = self.cfg.get("subscription_rules", [])
-        if not all_subs and not rules:
-            return
-
-        migrated = bool(self.cfg.get("subscription_rules_migrated", False))
-        changed = False
-        if not migrated and (not isinstance(rules, list) or not rules):
-            rules = []
-            for umo, subs in all_subs.items():
-                rules.append(self._build_subscription_rule(umo, subs))
-            changed = True
-            migrated = True
-        elif not migrated and isinstance(rules, list) and rules:
-            migrated = True
-            changed = True
-
-        grouped_rules: dict[str, dict] = {}
-        ordered_keys: list[str] = []
-        for rule in rules:
-            if not isinstance(rule, dict):
-                continue
-
-            rule.setdefault("__template_key", "subscription_rule")
-            rule.setdefault("target_id", self._target_id_from_umo(rule.get("umo", "")))
-            rule["umo"] = self._umo_from_rule(rule)
-            rule.setdefault("session_name", "")
-            key = rule["umo"] or rule.get("target_id", "")
-            if not key:
-                continue
-
-            if key not in grouped_rules:
-                grouped_rules[key] = {
-                    "__template_key": "subscription_rule",
-                    "target_id": rule.get("target_id", ""),
-                    "umo": rule.get("umo", ""),
-                    "session_name": rule.get("session_name", ""),
-                    "subscriptions": [],
-                }
-                ordered_keys.append(key)
-
-            if isinstance(rule.get("subscriptions"), list):
-                for sub_rule in rule.get("subscriptions", []):
-                    if not isinstance(sub_rule, dict):
-                        continue
-                    uid_str = str(sub_rule.get("uid", "")).strip()
-                    if not uid_str:
-                        continue
-                    grouped_rules[key]["subscriptions"].append(
-                        {
-                            "__template_key": "up_subscription",
-                            "uid": uid_str,
-                            "up_name": str(sub_rule.get("up_name", "")).strip()
-                            or uid_str,
-                            "filter_types": sub_rule.get(
-                                "filter_types",
-                                ["直播", "转发", "抽奖", "视频", "专栏", "图文"],
-                            ),
-                            "enabled": sub_rule.get("enabled", True),
-                        }
-                    )
-                continue
-
-            if isinstance(rule.get("uids"), list):
-                for uid in rule.get("uids", []):
-                    uid_str = str(uid).strip()
-                    if not uid_str:
-                        continue
-                    grouped_rules[key]["subscriptions"].append(
-                        self._build_subscription_entry(
-                            None,
-                            uid_str,
-                            self._push_types_to_filter_types(
-                                rule.get("filter_types", [])
-                            ),
-                        )
-                    )
-                changed = True
-                continue
-
-            uid_str = str(rule.get("uid", "")).strip()
-            if uid_str:
-                grouped_rules[key]["subscriptions"].append(
-                    {
-                        "__template_key": "up_subscription",
-                        "uid": uid_str,
-                        "up_name": str(rule.get("up_name", "")).strip() or uid_str,
-                        "filter_types": rule.get(
-                            "filter_types",
-                            ["直播", "转发", "抽奖", "视频", "专栏", "图文"],
-                        ),
-                        "enabled": rule.get("enabled", True),
-                    }
-                )
-                changed = True
-
-        rules = [grouped_rules[key] for key in ordered_keys]
-        for rule in rules:
-            if not isinstance(rule, dict):
-                continue
-            for sub_rule in rule.get("subscriptions", []):
-                if not isinstance(sub_rule, dict):
-                    continue
-                sub_rule.setdefault("__template_key", "up_subscription")
-                sub_rule["uid"] = str(sub_rule.get("uid", "")).strip()
-                sub_rule.setdefault("up_name", "")
-                if not str(sub_rule.get("up_name", "")).strip():
-                    sub_rule["up_name"] = sub_rule["uid"]
-                    changed = True
-                sub_rule.setdefault(
-                    "filter_types",
-                    ["直播", "转发", "抽奖", "视频", "专栏", "图文"],
-                )
-                sub_rule.setdefault("enabled", True)
-
-        self.cfg["subscription_rules"] = rules
-        if self.cfg.get("subscription_rules_migrated") != migrated:
-            self.cfg["subscription_rules_migrated"] = migrated
-            changed = True
-        if migrated:
-            new_subs = {}
-            for rule in rules:
-                if not isinstance(rule, dict):
-                    continue
-                umo = self._umo_from_rule(rule)
-                if not umo:
-                    continue
-                new_subs.setdefault(umo, [])
-                existing_by_uid = {
-                    str(sub.get("uid")): sub
-                    for sub in all_subs.get(umo, [])
-                    if sub.get("uid") is not None
-                }
-                for sub_rule in rule.get("subscriptions", []):
-                    if not isinstance(sub_rule, dict) or not sub_rule.get(
-                        "enabled", True
-                    ):
-                        continue
-                    uid_str = str(sub_rule.get("uid", "")).strip()
-                    if not uid_str:
-                        continue
-                    sub = existing_by_uid.get(uid_str, {}).copy()
-                    sub.update(
-                        {
-                            "uid": int(uid_str) if uid_str.isdigit() else uid_str,
-                            "up_name": str(sub_rule.get("up_name", "")).strip(),
-                            "is_live": sub.get("is_live", False),
-                            "filter_types": self._push_types_to_filter_types(
-                                sub_rule.get("filter_types", [])
-                            ),
-                            "filter_regex": sub.get("filter_regex", []),
-                            "recent_ids": sub.get("recent_ids", []),
-                        }
-                    )
-                    sub.setdefault("last", "")
-                    new_subs[umo].append(sub)
-            if new_subs != all_subs:
-                self.data_manager.data["bili_sub_list"] = new_subs
-                self.data_manager.save_sync()
-        if changed:
-            self.cfg.save_config()
-
-    def _upsert_subscription_rule_config(self, sub_user: str, sub_data: dict):
-        """Upsert one subscription into the WebUI config rules.
-
-        Args:
-            sub_user: Subscription target UMO.
-            sub_data: Stored subscription data.
-        """
-        uid = sub_data.get("uid")
-        uid_str = str(uid).strip()
-        if not sub_user or not uid_str:
-            return
-
-        rules = self.cfg.get("subscription_rules", [])
-        if not isinstance(rules, list):
-            rules = []
-
-        target_rule = None
-        for rule in rules:
-            if isinstance(rule, dict) and self._umo_from_rule(rule) == sub_user:
-                target_rule = rule
-                break
-
-        if target_rule is None:
-            target_rule = {
-                "__template_key": "subscription_rule",
-                "target_id": self._target_id_from_umo(sub_user),
-                "umo": sub_user,
-                "session_name": "",
-                "subscriptions": [],
             }
-            rules.append(target_rule)
-
-        target_rule.setdefault("__template_key", "subscription_rule")
-        target_rule["target_id"] = self._target_id_from_umo(sub_user)
-        target_rule["umo"] = sub_user
-        target_rule.setdefault("session_name", "")
-        target_rule.setdefault("subscriptions", [])
-
-        target_sub = None
-        for sub_rule in target_rule["subscriptions"]:
-            if isinstance(sub_rule, dict) and str(sub_rule.get("uid", "")) == uid_str:
-                target_sub = sub_rule
-                break
-
-        if target_sub is None:
-            target_sub = {"__template_key": "up_subscription"}
-            target_rule["subscriptions"].append(target_sub)
-
-        target_sub.update(
-            {
-                "__template_key": "up_subscription",
-                "uid": uid_str,
-                "up_name": str(sub_data.get("up_name", "")).strip() or uid_str,
-                "filter_types": self._filter_types_to_push_types(
-                    sub_data.get("filter_types", []) or []
-                ),
-                "enabled": True,
-            }
-        )
-        self.cfg["subscription_rules"] = rules
-        self.cfg["subscription_rules_migrated"] = True
-        self.cfg.save_config()
-
-    def _remove_subscription_rule_config(self, sub_user: str, uid: int | str):
-        """Remove one subscription from the WebUI config rules.
-
-        Args:
-            sub_user: Subscription target UMO.
-            uid: UP UID to remove.
-        """
-        uid_str = str(uid).strip()
-        rules = self.cfg.get("subscription_rules", [])
-        if not uid_str or not isinstance(rules, list):
-            return
-
-        next_rules = []
-        changed = False
-        for rule in rules:
-            if not isinstance(rule, dict):
-                continue
-            if self._umo_from_rule(rule) != sub_user:
-                next_rules.append(rule)
-                continue
-            subscriptions = [
-                sub_rule
-                for sub_rule in rule.get("subscriptions", [])
-                if not (
-                    isinstance(sub_rule, dict)
-                    and str(sub_rule.get("uid", "")).strip() == uid_str
-                )
-            ]
-            if len(subscriptions) != len(rule.get("subscriptions", [])):
-                changed = True
-            if subscriptions:
-                rule["subscriptions"] = subscriptions
-                next_rules.append(rule)
+            for sub in subscriptions:
+                uid = str(sub.get("uid", ""))
+                if uid and uid in by_uid:
+                    by_uid[uid].update(sub)
+                else:
+                    normalized[next_umo].append(sub)
+                    if uid:
+                        by_uid[uid] = sub
 
         if changed:
-            self.cfg["subscription_rules"] = next_rules
-            self.cfg.save_config()
-
-    def _remove_missing_subscription_rules_from_config(self):
-        """Drop WebUI config rules that no longer exist in stored subscriptions."""
-        all_subs = self.data_manager.get_all_subscriptions()
-        active_umos = set(all_subs)
-        rules = self.cfg.get("subscription_rules", [])
-        if not isinstance(rules, list):
-            return
-
-        next_rules = [
-            rule
-            for rule in rules
-            if isinstance(rule, dict) and self._umo_from_rule(rule) in active_umos
-        ]
-        if len(next_rules) != len(rules):
-            self.cfg["subscription_rules"] = next_rules
-            self.cfg.save_config()
-
-    async def _refresh_subscription_up_names(self):
-        """Fill WebUI subscription names from Bilibili user info."""
-        rules = self.cfg.get("subscription_rules", [])
-        if not isinstance(rules, list) or not rules:
-            return
-
-        uid_names: dict[str, str] = {}
-        changed = False
-        data_changed = False
-        all_subs = self.data_manager.get_all_subscriptions()
-
-        for rule in rules:
-            if not isinstance(rule, dict):
-                continue
-            for sub_rule in rule.get("subscriptions", []):
-                if not isinstance(sub_rule, dict):
-                    continue
-                uid = str(sub_rule.get("uid", "")).strip()
-                if not uid or not uid.isdigit():
-                    continue
-                if uid not in uid_names:
-                    info, _ = await self.bili_client.get_user_info(int(uid))
-                    uid_names[uid] = str((info or {}).get("name", "")).strip()
-                up_name = uid_names[uid]
-                if not up_name:
-                    continue
-                if sub_rule.get("up_name") != up_name:
-                    sub_rule["up_name"] = up_name
-                    changed = True
-
-        for subs in all_subs.values():
-            for sub in subs:
-                uid = str(sub.get("uid", "")).strip()
-                up_name = uid_names.get(uid, "")
-                if up_name and sub.get("up_name") != up_name:
-                    sub["up_name"] = up_name
-                    data_changed = True
-
-        if changed:
-            self.cfg["subscription_rules"] = rules
-            self.cfg.save_config()
-        if data_changed:
+            self.data_manager.data["bili_sub_list"] = normalized
             self.data_manager.save_sync()
-
-    async def _refresh_subscription_rule_session_names(self):
-        """Fill WebUI subscription rule session names from known UMO aliases."""
-        rules = self.cfg.get("subscription_rules", [])
-        if not isinstance(rules, list) or not rules:
-            return
-
-        umos = [
-            rule.get("umo")
-            for rule in rules
-            if isinstance(rule, dict) and rule.get("umo")
-        ]
-        if not umos:
-            return
-
-        aliases = await self.context.get_db().get_umo_aliases(umos)
-        alias_map = {alias.umo: alias for alias in aliases}
-        changed = False
-
-        for rule in rules:
-            if not isinstance(rule, dict):
-                continue
-            umo = rule.get("umo")
-            if not umo:
-                continue
-            alias = alias_map.get(umo)
-            session_name = get_umo_display_name(
-                umo=umo,
-                auto_name=alias.auto_name if alias else None,
-                user_alias=alias.user_alias if alias else None,
-            )
-            if session_name == umo:
-                group_name = await self._try_get_group_name(umo)
-                if group_name:
-                    session_name = group_name
-            if session_name and rule.get("session_name") != session_name:
-                rule["session_name"] = session_name
-                changed = True
-
-        if changed:
-            self.cfg["subscription_rules"] = rules
-            self.cfg.save_config()
 
     async def _try_get_group_name(self, umo: str) -> str:
         """Try to resolve a group display name from loaded platform adapters.
@@ -587,11 +240,159 @@ class Main(Star):
                 return group_name
         return ""
 
+    async def _get_session_display_name(
+        self, umo: str, alias_map: dict | None = None
+    ) -> str:
+        """Resolve a readable display name for one subscription session.
+
+        Args:
+            umo: Unified message origin.
+            alias_map: Optional preloaded UMO alias map.
+
+        Returns:
+            Readable session name, falling back to target ID or UMO.
+        """
+        alias = (alias_map or {}).get(umo)
+        session_name = get_umo_display_name(
+            umo=umo,
+            auto_name=alias.auto_name if alias else None,
+            user_alias=alias.user_alias if alias else None,
+        )
+        if session_name == umo:
+            session_name = await self._try_get_group_name(umo)
+        return session_name or self._target_id_from_umo(umo) or umo
+
+    async def _api_get_subscriptions(self) -> dict:
+        """Return subscriptions grouped by target session for the plugin page.
+
+        Returns:
+            Grouped subscription data consumed by the plugin management page.
+        """
+        all_subs = self.data_manager.get_all_subscriptions()
+        umos = list(all_subs)
+        aliases = await self.context.get_db().get_umo_aliases(umos) if umos else []
+        alias_map = {alias.umo: alias for alias in aliases}
+        groups = []
+        for umo, subscriptions in all_subs.items():
+            session_name = await self._get_session_display_name(umo, alias_map)
+            groups.append(
+                {
+                    "umo": umo,
+                    "target_id": self._target_id_from_umo(umo),
+                    "session_name": session_name,
+                    "subscriptions": [
+                        {
+                            "uid": str(sub.get("uid", "")),
+                            "up_name": str(sub.get("up_name", "")).strip()
+                            or str(sub.get("uid", "")),
+                            "push_types": self._filter_types_to_push_types(
+                                sub.get("filter_types", []) or []
+                            ),
+                            "enabled": bool(sub.get("enabled", True)),
+                        }
+                        for sub in subscriptions
+                        if sub.get("uid") is not None
+                    ],
+                }
+            )
+        return {"groups": groups}
+
+    async def _api_save_subscriptions(self) -> tuple[dict, int] | dict:
+        """Validate and save grouped subscriptions from the plugin page.
+
+        Returns:
+            Save result with the number of groups and subscriptions.
+        """
+        payload = await request.json(default={})
+        groups = payload.get("groups") if isinstance(payload, dict) else None
+        if not isinstance(groups, list):
+            return {"status": "error", "message": "groups 必须是列表"}, 400
+
+        old_subs = self.data_manager.get_all_subscriptions()
+        next_subs: dict[str, list[dict]] = {}
+        valid_push_types = set(self._filter_types_to_push_types([]))
+        seen_umos: set[str] = set()
+        seen_pairs: set[tuple[str, str]] = set()
+        for group in groups:
+            if not isinstance(group, dict):
+                return {"status": "error", "message": "群组格式错误"}, 400
+            target_id = str(group.get("target_id", "")).strip()
+            umo = str(group.get("umo", "")).strip()
+            if umo and target_id and self._target_id_from_umo(umo) != target_id:
+                umo = ""
+            if not umo and target_id:
+                matched = [
+                    old_umo
+                    for old_umo in old_subs
+                    if self._target_id_from_umo(old_umo) == target_id
+                ]
+                umo = (
+                    matched[0]
+                    if len(matched) == 1
+                    else f"default:GroupMessage:{target_id}"
+                )
+            if not umo or len(umo.split(":", 2)) != 3 or not is_valid_umo(umo):
+                return {"status": "error", "message": "推送会话 ID 格式错误"}, 400
+            if umo in seen_umos:
+                return {"status": "error", "message": f"群组重复: {umo}"}, 400
+            seen_umos.add(umo)
+
+            subscriptions = group.get("subscriptions", [])
+            if not isinstance(subscriptions, list):
+                return {"status": "error", "message": "UP 主订阅必须是列表"}, 400
+            existing_by_uid = {
+                str(sub.get("uid")): sub
+                for sub in old_subs.get(umo, [])
+                if sub.get("uid") is not None
+            }
+            next_subs.setdefault(umo, [])
+            for subscription in subscriptions:
+                if not isinstance(subscription, dict):
+                    return {"status": "error", "message": "UP 主格式错误"}, 400
+                uid = str(subscription.get("uid", "")).strip()
+                if not uid.isdigit():
+                    return {"status": "error", "message": f"UID 格式错误: {uid}"}, 400
+                pair = (umo, uid)
+                if pair in seen_pairs:
+                    return {"status": "error", "message": f"UID {uid} 重复"}, 400
+                seen_pairs.add(pair)
+                push_types = subscription.get("push_types", [])
+                if not isinstance(push_types, list):
+                    return {"status": "error", "message": "推送类型格式错误"}, 400
+                if not push_types:
+                    return {"status": "error", "message": "至少选择一种推送类型"}, 400
+                if any(push_type not in valid_push_types for push_type in push_types):
+                    return {"status": "error", "message": "推送类型包含无效值"}, 400
+                sub = existing_by_uid.get(uid, {}).copy()
+                sub.update(
+                    {
+                        "uid": int(uid),
+                        "up_name": str(subscription.get("up_name", "")).strip() or uid,
+                        "enabled": bool(subscription.get("enabled", True)),
+                        "filter_types": self._push_types_to_filter_types(push_types),
+                        "filter_regex": sub.get("filter_regex", []),
+                        "recent_ids": sub.get("recent_ids", []),
+                        "is_live": sub.get("is_live", False),
+                    }
+                )
+                sub.setdefault("last", "")
+                next_subs[umo].append(sub)
+
+        self.data_manager.data["bili_sub_list"] = {
+            umo: subscriptions
+            for umo, subscriptions in next_subs.items()
+            if subscriptions
+        }
+        self.data_manager.save_sync()
+        return {
+            "message": "订阅已保存",
+            "groups": len(self.data_manager.data["bili_sub_list"]),
+            "subscriptions": len(seen_pairs),
+        }
+
     def _start_tasks(self):
         """启动或重启后台任务。"""
         self._restart_task = asyncio.create_task(self._restart_background_tasks())
-        asyncio.create_task(self._refresh_subscription_rule_session_names())
-        asyncio.create_task(self._refresh_subscription_up_names())
 
     async def _cancel_task(self, task_name: str):
         task = getattr(self, task_name, None)
@@ -692,7 +493,7 @@ class Main(Star):
             else:
                 filter_regex.append(arg)
 
-        sub_user = event.unified_msg_origin
+        sub_user = self._subscription_user_from_event(event)
         if not uid.isdigit():
             return MessageEventResult().message("UID 格式错误")
 
@@ -700,10 +501,6 @@ class Main(Star):
         if await self.data_manager.update_subscription(
             sub_user, int(uid), filter_types, filter_regex
         ):
-            # 如果已存在，更新其过滤条件
-            existing = self.data_manager.get_subscription(sub_user, int(uid))
-            if existing:
-                self._upsert_subscription_rule_config(sub_user, existing)
             return MessageEventResult().message("该动态已订阅，已更新过滤条件。")
         # 以下为新增订阅
         _sub_data = {
@@ -746,7 +543,6 @@ class Main(Star):
             msg = f"订阅成功，但获取 UP 主信息失败: {e}"
 
         if not usr_info:
-            self._upsert_subscription_rule_config(sub_user, stored_sub)
             return MessageEventResult().message(msg)
 
         try:
@@ -754,7 +550,6 @@ class Main(Star):
             name = usr_info.get("name", str(uid))
             stored_sub["up_name"] = name
             await self.data_manager.add_subscription(sub_user, stored_sub)
-            self._upsert_subscription_rule_config(sub_user, stored_sub)
             sex = usr_info.get("sex", "未知")
             avatar = usr_info.get("face", "")
             filter_desc = ""
@@ -805,34 +600,41 @@ class Main(Star):
     @command("bili_sub_list", alias={"订阅列表"})
     async def sub_list(self, event: AstrMessageEvent):
         """查看 bilibili 动态监控列表"""
-        sub_user = event.unified_msg_origin
-        ret = """订阅列表：\n"""
+        sub_user = self._subscription_user_from_event(event)
         subs = self.data_manager.get_subscriptions_by_user(sub_user)
 
         if not subs:
             return MessageEventResult().message("无订阅")
-        else:
-            for idx, uid_sub_data in enumerate(subs):
-                uid = uid_sub_data["uid"]
+
+        session_name = await self._get_session_display_name(sub_user)
+        ret = f"订阅列表：{session_name} ({self._target_id_from_umo(sub_user)})\n"
+        changed = False
+        for idx, uid_sub_data in enumerate(subs):
+            uid = uid_sub_data["uid"]
+            up_name = str(uid_sub_data.get("up_name", "")).strip()
+            if not up_name:
                 info, _ = await self.bili_client.get_user_info(int(uid))
-                if not info:
-                    ret += f"{idx + 1}. {uid} - 无法获取 UP 主信息\n"
-                else:
-                    name = info["name"]
-                    ret += f"{idx + 1}. {uid} - {name}\n"
-            return MessageEventResult().message(ret)
+                up_name = str((info or {}).get("name", "")).strip()
+                if up_name:
+                    uid_sub_data["up_name"] = up_name
+                    changed = True
+            if not up_name:
+                up_name = "无法获取 UP 主名称"
+            ret += f"{idx + 1}. {up_name} ({uid})\n"
+        if changed:
+            self.data_manager.save_sync()
+        return MessageEventResult().message(ret)
 
     @command("bili_sub_del", alias={"订阅删除"})
     async def sub_del(self, event: AstrMessageEvent, uid: str):
         """删除 bilibili 动态监控"""
-        sub_user = event.unified_msg_origin
+        sub_user = self._subscription_user_from_event(event)
         if not uid or not uid.isdigit():
             return MessageEventResult().message("参数错误，请提供正确的UID。")
 
         uid2del = int(uid)
 
         if await self.data_manager.remove_subscription(sub_user, uid2del):
-            self._remove_subscription_rule_config(sub_user, uid2del)
             return MessageEventResult().message("删除成功")
         else:
             return MessageEventResult().message("未找到指定的订阅")
@@ -840,19 +642,19 @@ class Main(Star):
     @permission_type(PermissionType.ADMIN)
     @command("bili_global_del", alias={"全局删除"})
     async def global_sub_del(self, event: AstrMessageEvent, umo: str = ""):
-        """管理员指令。通过 UMO 删除某一个群聊或者私聊的所有订阅。"""
+        """管理员指令。删除某一个群聊或者私聊的所有订阅。"""
         if not umo:
-            umo = event.unified_msg_origin
+            umo = self._subscription_user_from_event(event)
+        else:
+            umo = self._subscription_umo_from_arg(umo)
 
         if not is_valid_umo(umo):
             return MessageEventResult().message(
-                "格式错误。请提供完整的 UMO (如 platform:type:id)。\n"
-                "提示：您可以先使用 /全局列表 查看所有已订阅会话的 UMO，然后复制完整的 UMO 进行删除。\n"
-                "示例：/全局删除 aiocqhttp:group:123456"
+                "格式错误。群聊可直接填写群号，也可填写完整会话 ID。\n"
+                "示例：/全局删除 123456"
             )
 
         msg = await self.data_manager.remove_all_for_user(umo)
-        self._remove_missing_subscription_rules_from_config()
         return MessageEventResult().message(msg)
 
     @permission_type(PermissionType.ADMIN)
@@ -861,9 +663,10 @@ class Main(Star):
         self, event: AstrMessageEvent, umo: str, uid: str, input: GreedyStr
     ):
         """管理员指令。通过 UID 添加某一个用户的所有订阅。"""
+        umo = self._subscription_umo_from_arg(umo)
         if not is_valid_umo(umo) or not uid.isdigit():
             return MessageEventResult().message(
-                "请提供正确的UMO与UID。使用 /sid 指令查看当前会话的 UMO 或参考 WebUI-自定义规则。"
+                "请提供正确的群号/会话 ID 与 UID。群聊示例：/全局订阅 123456 1909445"
             )
         args = input.strip().split(" ") if input.strip() else []
         filter_types: list[str] = []
@@ -877,9 +680,6 @@ class Main(Star):
         if await self.data_manager.update_subscription(
             umo, int(uid), filter_types, filter_regex
         ):
-            existing = self.data_manager.get_subscription(umo, int(uid))
-            if existing:
-                self._upsert_subscription_rule_config(umo, existing)
             return MessageEventResult().message("该动态已订阅，已更新过滤条件")
 
         _sub_data = {
@@ -918,7 +718,6 @@ class Main(Star):
             if usr_info:
                 stored_sub["up_name"] = usr_info.get("name", str(uid))
             await self.data_manager.add_subscription(umo, stored_sub)
-            self._upsert_subscription_rule_config(umo, stored_sub)
             if not usr_info:
                 return MessageEventResult().message(msg)
             else:
@@ -935,11 +734,26 @@ class Main(Star):
         if not all_subs:
             return MessageEventResult().message("没有任何会话订阅过。")
 
-        for sub_user in all_subs:
-            ret += f"- {sub_user}\n"
-            for sub in all_subs[sub_user]:
+        aliases = await self.context.get_db().get_umo_aliases(list(all_subs))
+        alias_map = {alias.umo: alias for alias in aliases}
+        changed = False
+        for sub_user, subs in all_subs.items():
+            session_name = await self._get_session_display_name(sub_user, alias_map)
+            ret += f"- {session_name} ({self._target_id_from_umo(sub_user)})\n"
+            for sub in subs:
                 uid = sub.get("uid")
-                ret += f"  - {uid}\n"
+                up_name = str(sub.get("up_name", "")).strip()
+                if not up_name:
+                    info, _ = await self.bili_client.get_user_info(int(uid))
+                    up_name = str((info or {}).get("name", "")).strip()
+                    if up_name:
+                        sub["up_name"] = up_name
+                        changed = True
+                if not up_name:
+                    up_name = "无法获取 UP 主名称"
+                ret += f"  - {up_name} ({uid})\n"
+        if changed:
+            self.data_manager.save_sync()
         return MessageEventResult().message(ret)
 
     @command("bili帮助", alias={"bilihelp"})
@@ -953,7 +767,7 @@ class Main(Star):
             "   订阅指定 UP 主的动态。支持过滤类型：forward(转发), lottery(抽奖), video(视频), article(专栏), draw(图文)。\n"
             "   示例：/订阅动态 123456 video\n"
             "2. /订阅列表\n"
-            "   查看当前会话的订阅列表。\n"
+            "   查看当前会话的订阅列表，显示会话名和 UP 主名称。\n"
             "3. /订阅删除 [uid]\n"
             "   取消订阅指定 UP 主。\n"
             "4. /测试动态 [uid]\n"
@@ -964,14 +778,17 @@ class Main(Star):
             "   扫码登录 Bilibili。\n"
             "2. /bili_logout\n"
             "   退出登录。\n"
-            "3. /全局订阅 [umo] [uid]\n"
-            "   为指定会话添加订阅。\n"
-            "4. /全局删除 [umo]\n"
-            "   删除指定会话的所有订阅。\n"
+            "3. /全局订阅 [群号/会话ID] [uid]\n"
+            "   为指定会话添加订阅。群聊直接填群号即可。\n"
+            "4. /全局删除 [群号/会话ID]\n"
+            "   删除指定会话的所有订阅。不填时删除当前会话。\n"
             "5. /全局列表\n"
-            "   查看所有会话的订阅情况。\n"
+            "   查看所有会话的订阅情况，按会话名显示 UP 主名称。\n"
             "6. /推送测试 [uid]\n"
             "   测试直播推送状态。\n"
+            "\n"
+            "【管理面板】\n"
+            "插件详情页打开 subscriptions，可按群组管理多个 UP 主和推送类型。\n"
             "━━━━━━━━━━━━━━\n"
         )
         return MessageEventResult().message(help_text)
@@ -982,7 +799,7 @@ class Main(Star):
         if not uid.isdigit():
             return MessageEventResult().message("UID 格式错误")
 
-        sub_user = event.unified_msg_origin
+        sub_user = self._subscription_user_from_event(event)
         dyn = await self.bili_client.get_latest_dynamics(int(uid))
         if dyn:
             result_list = await self.dynamic_listener._parse_and_filter_dynamics(
@@ -1021,7 +838,7 @@ class Main(Star):
     @permission_type(PermissionType.ADMIN)
     async def push_live(self, event: AstrMessageEvent):
         """调试指令：立即检测并推送当前已订阅且正在直播的直播间信息。"""
-        sub_user = event.unified_msg_origin
+        sub_user = self._subscription_user_from_event(event)
         await self.dynamic_listener.push_all_live_status(sub_user)
 
     @command("bili_push_test", alias={"推送测试"})
@@ -1031,7 +848,7 @@ class Main(Star):
         if not uid.isdigit():
             return MessageEventResult().message("请输入正确的UID。")
 
-        sub_user = event.unified_msg_origin
+        sub_user = self._subscription_user_from_event(event)
         await self.dynamic_listener.test_push(sub_user, int(uid))
 
     async def terminate(self):

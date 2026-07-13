@@ -32,15 +32,16 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 | :--- | :--- |
 | `sessdata` | Bilibili SESSDATA。未扫码登录时会使用它访问 Bilibili。 |
 | `interval_mins` | 轮询检查间隔，单位分钟。 |
+| `live_push_interval_mins` | 主播直播中重复提醒的间隔，单位分钟。 |
 | `rai` | 是否将图文动态渲染为图片。 |
 | `node` | 是否使用转发消息形式推送图文动态。 |
 | `dynamic_limit` | 每个 UP 主单次动态推送数量限制。 |
 
 推荐使用 `/bili_login` 扫码登录。扫码登录成功后，凭据会保存到插件数据目录；执行 `/bili_logout` 后会清除已保存凭据，并回退到配置里的 `sessdata`。
 
-## 管理面板订阅
+## 订阅管理页面
 
-管理面板中的 `订阅会话列表` 使用按会话嵌套的结构：
+进入插件详情页的 `subscriptions` 页面管理订阅。页面完全使用插件自己的数据和 API：
 
 - 外层是推送目标会话。
 - 内层是该会话订阅的 UP 主列表。
@@ -48,12 +49,12 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 
 ### 推送目标会话
 
-添加会话时填写 `推送目标会话`：
+添加群组时填写 `群号/目标 ID`：
 
 - 群聊填写群号。
 - 私聊填写用户 ID。
 
-保存后插件会尝试自动补全会话名称，折叠列表会优先显示会话名称。
+已有群组会自动显示会话名称；群聊订阅会按群号保存，不会按操作人的 QQ 号拆分。
 
 ### UP 主
 
@@ -62,7 +63,7 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 | 字段 | 说明 |
 | :--- | :--- |
 | `UID` | 要订阅的 UP 主 UID。 |
-| `类型` | 要推送的内容类型。 |
+| `推送类型` | 要推送的内容类型。 |
 | `启用` | 关闭后该 UID 不再推送。 |
 
 可选推送类型：
@@ -74,7 +75,7 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 - 专栏
 - 图文
 
-默认会选中全部类型。保存后插件会尝试获取 UP 主名称，折叠列表会优先显示 UP 主名称。
+默认会选中全部类型。保存后插件会保留动态 ID、直播状态等运行字段。
 
 同一会话需要订阅多个 UP 主时，只需在该会话下添加多条 UP 主记录。每条记录都可以独立开关、独立选择推送类型。
 
@@ -85,7 +86,7 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 | 命令 | 参数 | 说明 | 别名 |
 | :--- | :--- | :--- | :--- |
 | `/bili_sub` | `<UID> [过滤类型/正则...]` | 订阅当前会话的 UP 主动态；若已订阅则更新过滤条件。 | `/订阅动态` |
-| `/bili_sub_list` | 无 | 查看当前会话的订阅列表。 | `/订阅列表` |
+| `/bili_sub_list` | 无 | 查看当前会话的订阅列表，显示会话名和 UP 主名称。 | `/订阅列表` |
 | `/bili_sub_del` | `<UID>` | 删除当前会话中指定 UP 主订阅。 | `/订阅删除` |
 | `/测试动态` | `<UID>` | 测试获取并推送指定 UP 主的最新动态，不保存订阅。 | `/动态测试` |
 | `/bili帮助` | 无 | 查看插件帮助。 | `/bilihelp` |
@@ -96,11 +97,20 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 | :--- | :--- | :--- | :--- |
 | `/bili_login` | 无 | 扫码登录 Bilibili，仅支持私聊触发。 | 无 |
 | `/bili_logout` | 无 | 清除已保存的 Bilibili 登录凭据。 | 无 |
-| `/bili_global_sub` | `<UMO> <UID> [过滤类型/正则...]` | 为指定会话添加或更新 UP 主订阅。 | `/全局订阅` |
-| `/bili_global_del` | `[UMO]` | 删除指定会话的全部订阅；不填时删除当前会话。 | `/全局删除` |
-| `/bili_global_list` | 无 | 查看所有会话订阅情况。 | `/全局列表` |
+| `/bili_global_sub` | `<群号/会话ID> <UID> [过滤类型/正则...]` | 为指定会话添加或更新 UP 主订阅；群聊直接填群号即可。 | `/全局订阅` |
+| `/bili_global_del` | `[群号/会话ID]` | 删除指定会话的全部订阅；不填时删除当前会话。 | `/全局删除` |
+| `/bili_global_list` | 无 | 查看所有会话订阅情况，按会话名显示 UP 主名称。 | `/全局列表` |
 | `/bili_push_live` | 无 | 立即检测并推送当前会话已订阅且正在直播的直播间。 | `/推送直播` |
 | `/bili_push_test` | `<UID>` | 测试指定 UP 主的直播推送状态。 | `/推送测试` |
+
+群聊推荐直接填写群号，例如：
+
+```text
+/全局订阅 298605370 1909445
+/全局删除 298605370
+```
+
+如果需要私聊或其他平台会话，也可以填写完整会话 ID。旧版本的 `default:GroupMessage:<操作人QQ>_<群号>` 会自动按最后的群号规范化保存。
 
 ## 命令过滤类型
 
@@ -125,14 +135,14 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 
 表示订阅 UID `123456`，但过滤抽奖动态，并过滤正文命中 `关注` 的动态。
 
-管理面板里的 `类型` 与命令过滤类型方向相反：管理面板勾选的是“要推送的类型”，命令里填写的是“要过滤掉的类型”。
+页面里的 `推送类型` 与命令过滤类型方向相反：页面勾选的是“要推送的类型”，命令里填写的是“要过滤掉的类型”。
 
 ## 订阅同步
 
-管理面板和命令订阅会自动同步：
+页面和命令订阅会自动同步：
 
-- 在管理面板新增、删除、启停 UP 主，会同步到底层轮询数据。
-- 通过命令新增、更新、删除订阅，也会同步回管理面板配置。
+- 在订阅管理页面新增、删除、启停 UP 主，会同步到底层轮询数据。
+- 通过命令新增、更新、删除订阅，刷新页面即可看到最新数据。
 - 已有订阅的 `last`、`recent_ids`、直播状态等运行数据会尽量保留。
 
 ## 注意事项
@@ -140,7 +150,7 @@ data/plugin_data/astrbot_plugin_zybilibili/astrbot_plugin_zybilibili.json
 - Bilibili 接口可能因为风控或凭据失效返回异常，建议使用 `/bili_login` 登录专用小号。
 - 如果订阅后看不到会话名称或 UP 主名称，保存后等待插件自动刷新即可；获取失败时会显示群号或 UID。
 - 图文动态图片过长时，QQ 等平台可能会限制直接发送，插件会按当前配置尝试用图片或转发消息推送。
-- 修改配置后如管理面板显示没有变化，请强制刷新浏览器页面。
+- 修改订阅后如页面显示没有变化，请强制刷新浏览器页面。
 
 ## 许可证
 

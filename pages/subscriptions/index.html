@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>订阅管理</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="page-shell">
+      <header class="page-header">
+        <div>
+          <h1>哔哩哔哩订阅管理</h1>
+          <p>按群组管理多个 UP 主订阅，每个 UP 主可单独选择推送类型。</p>
+        </div>
+        <div class="toolbar">
+          <button id="add-group" class="button secondary">新增群组</button>
+          <button id="refresh" class="button secondary">刷新</button>
+          <button id="save" class="button primary">保存全部</button>
+        </div>
+      </header>
+
+      <div id="status" class="status" role="status"></div>
+      <section id="groups" class="groups" aria-live="polite"></section>
+    </main>
+    <script type="module" src="./script.js"></script>
+  </body>
+</html>

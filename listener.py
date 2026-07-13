@@ -46,6 +46,9 @@ class DynamicListener:
         self.bili_client = bili_client
         self.renderer = renderer
         self.interval_mins = float(cfg.get("interval_mins", 20))
+        self.live_push_interval_mins = max(
+            1, float(cfg.get("live_push_interval_mins", 120))
+        )
         self.rai = cfg.get("rai", True)
         self.node = cfg.get("node", False)
         self.dynamic_limit = cfg.get("dynamic_limit", 5)
@@ -153,6 +156,8 @@ class DynamicListener:
         grouped: dict[int, list[tuple[str, dict[str, Any]]]] = {}
         for sub_user, sub_list in all_subs.items():
             for sub_data in sub_list:
+                if not sub_data.get("enabled", True):
+                    continue
                 uid = sub_data.get("uid")
                 if uid is None:
                     continue
@@ -390,7 +395,7 @@ class DynamicListener:
             else:
                 last_reminder_ts = sub_data.get("last_live_reminder_ts", 0)
                 now = int(time.time())
-                if now - last_reminder_ts >= 7200:
+                if now - last_reminder_ts >= self.live_push_interval_mins * 60:
                     logger.info(f"向 {sub_user} 发送 UID {uid} 的直播中提醒。")
                     await self._process_live_ongoing(sub_user, sub_data, live_room)
                     await self.data_manager.update_live_status(
@@ -400,7 +405,11 @@ class DynamicListener:
             await self._process_live_end(sub_user, sub_data, live_room)
 
     async def push_all_live_status(self, sub_user: str):
-        subs = self.data_manager.get_subscriptions_by_user(sub_user) or []
+        subs = [
+            sub
+            for sub in self.data_manager.get_subscriptions_by_user(sub_user) or []
+            if sub.get("enabled", True)
+        ]
         count = 0
         for sub in subs:
             uid = sub.get("uid")

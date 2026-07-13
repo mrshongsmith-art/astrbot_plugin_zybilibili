@@ -112,6 +112,7 @@ class DataManager:
         if sub:
             sub["filter_types"] = filter_types
             sub["filter_regex"] = filter_regex
+            sub["enabled"] = True
             await self.save()
             return True
         return False
